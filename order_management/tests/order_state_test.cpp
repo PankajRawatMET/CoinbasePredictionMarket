@@ -74,6 +74,37 @@ struct Rig {
     std::vector<OrderAnomaly> anomalies;
 };
 
+TEST(OrderStateTest, RebuildsBasisAcrossOverlappingRecoveryAndReversals) {
+    OrderState state;
+    std::vector<ExecutionReport> history;
+    const auto fill = [&](std::string id, Side side, cpm::Qty qty, cpm::Price price) {
+        auto r = report(id, ExecType::Trade, OrdStatus::Filled, 0, qty, id);
+        r.side = side;
+        r.order_id = id;
+        r.fill = Fill{qty, price, id, true, 0};
+        history.push_back(r);
+    };
+    fill("1", Side::Buy, 200, 500);
+    fill("2", Side::Buy, 200, 540);
+    fill("3", Side::Sell, 100, 560);
+    state.apply(history.back());
+    ASSERT_TRUE(state.recover_fills(kSym, history, 300).empty());
+    EXPECT_EQ(state.position(kSym)->average_open, 520);
+    auto exit = sent("exit", Side::Sell, 300);
+    exit.time_in_force = TimeInForce::Ioc;
+    state.reserve_managed_order(exit);
+    exit.cl_ord_id = "other";
+    EXPECT_THROW(state.reserve_managed_order(exit), std::runtime_error);
+    state.discard_unsent("exit");
+    fill("4", Side::Sell, 400, 600);
+    state.apply(history.back());
+    EXPECT_EQ(state.position(kSym)->average_open, 600);
+    EXPECT_THROW(state.reserve_managed_order(exit), std::runtime_error);
+    fill("5", Side::Buy, 100, 550);
+    state.apply(history.back());
+    EXPECT_EQ(state.position(kSym)->average_open, 0);
+}
+
 TEST(OrderStateTest, TracksAnOrderFromSendToResting) {
     Rig rig;
     rig.state.record_sent(sent("o1"));

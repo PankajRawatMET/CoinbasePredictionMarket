@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -396,19 +397,16 @@ TEST(CryptoMmQuotes, QuotesOnlyAtPricesTheGridHas) {
 }
 
 // Inventory: stop adding to the side that would extend the position.
-TEST(CryptoMmQuotes, StopsAtTheInventoryLimitRatherThanQuotingOneSide) {
+TEST(CryptoMmQuotes, KeepsOnlyTheReducingSideAtTheInventoryLimit) {
     auto p = params();
     p.max_inventory = 300;
 
-    // At the limit it is done: both sides off, and it asks to be stopped.
-    // It does not go on quoting the reducing side - a position at the limit
-    // is the operator's to decide about.
     Position lengthy = flat();
     lengthy.net = 300;
     const auto long_limited = desired_quotes(book(500, 400), lengthy, p);
-    EXPECT_TRUE(long_limited.stop);
+    EXPECT_FALSE(long_limited.stop);
     EXPECT_FALSE(long_limited.bid.has_value());
-    EXPECT_FALSE(long_limited.ask.has_value());
+    EXPECT_TRUE(long_limited.ask.has_value());
     // The reason says which way and by how much, because it is what the
     // operator reads on the row afterwards.
     EXPECT_EQ(long_limited.reason, "long inventory limit reached: net 3 of 3");
@@ -416,8 +414,8 @@ TEST(CryptoMmQuotes, StopsAtTheInventoryLimitRatherThanQuotingOneSide) {
     Position shorted = flat();
     shorted.net = -400;
     const auto short_limited = desired_quotes(book(500, 400), shorted, p);
-    EXPECT_TRUE(short_limited.stop);
-    EXPECT_FALSE(short_limited.bid.has_value());
+    EXPECT_FALSE(short_limited.stop);
+    EXPECT_TRUE(short_limited.bid.has_value());
     EXPECT_FALSE(short_limited.ask.has_value());
     EXPECT_EQ(short_limited.reason, "short inventory limit reached: net -4 of 3");
 
@@ -859,49 +857,151 @@ TEST(CryptoMmDriver, BadqCancelsTheRestingQuotesAndPutsThemBackWhenTheMarketNarr
     EXPECT_EQ(fake.sent.size(), 4u) << "it did not come back when the market did";
 }
 
-TEST(CryptoMmDriver, AsksToBeStoppedAtTheInventoryLimitAndQuotesNothingMore) {
-    auto p = params();
-    p.max_inventory = 300;
-    Fake fake(p);
-    fake.manager->on_market(book(500, 400), flat(), {});
-    ASSERT_EQ(fake.sent.size(), 2u);
-    for (auto& order : fake.sent) fake.acknowledge(order);
-
-    // A fill takes it to the limit.
-    Position full = flat();
-    full.net = 300;
-    fake.manager->on_market(book(500, 400), full, {});
-
-    ASSERT_EQ(fake.stop_asked.size(), 1u);
-    EXPECT_EQ(fake.stop_asked.front(), "long inventory limit reached: net 3 of 3");
-    EXPECT_EQ(fake.sent.size(), 2u) << "nothing more is placed";
-    // The quotes are not cancelled here: the host withdraws on its way out
-    // of this pass, and cancelling twice would race its own cancel.
-    EXPECT_TRUE(fake.cancels.empty());
-    EXPECT_EQ(fake.manager->last_reason(), "long inventory limit reached: net 3 of 3");
-
-    // It keeps asking for as long as the host has not acted, and never
-    // starts quoting again by itself.
-    fake.manager->on_market(book(500, 400), full, {});
-    EXPECT_EQ(fake.sent.size(), 2u);
-    EXPECT_EQ(fake.stop_asked.size(), 2u);
+void confirm_cancels(Fake& fake) {
+    for (const auto& request : fake.cancels) {
+        ExecutionReport report;
+        report.cl_ord_id = request.cl_ord_id;
+        report.orig_cl_ord_id = request.orig_cl_ord_id;
+        report.exec_type = ExecType::Canceled;
+        report.status = OrdStatus::Canceled;
+        report.symbol = kSym;
+        report.side = request.side;
+        fake.manager->on_report(report);
+    }
+    fake.cancels.clear();
 }
 
-TEST(CryptoMmDriver, WithTheInventoryLimitAndNoOwnerItJustComesOff) {
-    // The one-shot crypto_mm binary has no host to ask: a strategy with no
-    // owner can only take its own quotes off, and that is what it does.
-    auto p = params();
-    p.max_inventory = 300;
-    Fake fake(p, false);
-    fake.manager->on_market(book(500, 400), flat(), {});
-    ASSERT_EQ(fake.sent.size(), 2u);
-    for (auto& order : fake.sent) fake.acknowledge(order);
-
-    Position full = flat();
-    full.net = 300;
-    fake.manager->on_market(book(500, 400), full, {});
+TEST(CryptoMmDriver, ReducesThenResumesAndClipsTheRemainingCapacity) {
+    Fake fake;
+    const auto b = book(500, 400);
+    fake.manager->on_market(b, flat(), {});
+    Position p = flat();
+    p.net = 500;
+    fake.manager->on_market(b, p, {});
     EXPECT_TRUE(fake.stop_asked.empty());
-    EXPECT_EQ(fake.cancels.size(), 2u) << "both quotes come off";
+    ASSERT_EQ(fake.cancels.size(), 1u);
+    EXPECT_EQ(fake.cancels.front().side, Side::Buy);
+    confirm_cancels(fake);
+    p.net = 475;
+    fake.manager->on_market(b, p, {});
+    ASSERT_TRUE(fake.manager->live_bid());
+    EXPECT_EQ(fake.manager->live_bid()->quantity, 25);
+    EXPECT_TRUE(fake.manager->live_ask());
+}
+
+TEST(CryptoMmDriver, LongAndShortTriggersAreInclusiveAtTenTicks) {
+    for (int sign : {1, -1}) {
+        for (int move : {-10, 10}) {
+            Fake fake;
+            Position p = flat();
+            p.net = sign * 200;
+            p.average_open = 500;
+            const auto touch = 500 + sign * move * 10;
+            const auto b = sign > 0 ? book(touch, 300) : book(300, 1000 - touch);
+            fake.manager->on_market(b, p, {});
+            ASSERT_EQ(fake.sent.size(), 1u);
+            EXPECT_EQ(fake.sent.front().price, touch);
+            EXPECT_EQ(fake.sent.front().side, sign > 0 ? Side::Sell : Side::Buy);
+            EXPECT_EQ(fake.sent.front().time_in_force, cpm::oms::TimeInForce::Ioc);
+            EXPECT_EQ(fake.manager->status().management.trigger, move > 0 ? "TP" : "SL");
+            fake.manager->on_market(b, p, {});
+            EXPECT_EQ(fake.sent.size(), 1u);
+        }
+    }
+}
+
+TEST(CryptoMmDriver, CancelsThenExitsLatestNetRetriesResidualAndResumes) {
+    Fake fake;
+    const auto now = cpm::oms::Clock::now();
+    Position p = flat();
+    p.net = 300;
+    p.average_open = 500;
+    fake.manager->on_market(book(590, 390), p, now);
+    ASSERT_EQ(fake.sent.size(), 2u);
+    fake.manager->on_market(book(600, 380), p, now);
+    ASSERT_EQ(fake.cancels.size(), 2u);
+    EXPECT_EQ(fake.sent.size(), 2u);
+    confirm_cancels(fake);
+    p.net = 200;
+    const auto b = book(550, 400);
+    fake.manager->on_market(b, p, now);
+    ASSERT_EQ(fake.sent.size(), 3u);
+    EXPECT_EQ(fake.sent.back().quantity, 200);
+    ExecutionReport r;
+    r.cl_ord_id = fake.sent.back().cl_ord_id;
+    r.exec_type = ExecType::Trade;
+    r.leaves_quantity = 50;
+    fake.manager->on_report(r);
+    p.net = 50;
+    fake.manager->on_market(b, p, now + 1s);
+    EXPECT_EQ(fake.sent.size(), 3u);
+    r.exec_type = ExecType::Expired;
+    fake.manager->on_report(r);
+    fake.manager->on_market(b, p, now + 2s);
+    ASSERT_EQ(fake.sent.size(), 4u);
+    EXPECT_EQ(fake.sent.back().quantity, 50);
+    r.cl_ord_id = fake.sent.back().cl_ord_id;
+    r.exec_type = ExecType::Trade;
+    r.leaves_quantity = 0;
+    fake.manager->on_report(r);
+    fake.manager->on_market(b, flat(), now + 3s);
+    EXPECT_EQ(fake.sent.size(), 6u);
+    EXPECT_TRUE(fake.manager->status().management.trigger.empty());
+}
+
+TEST(CryptoMmDriver, DisabledExitAndFractionalEntryAcrossGridBoundary) {
+    auto config = params();
+    config.stop_loss_ticks = 0;
+    Fake fake(config);
+    Position p = flat();
+    p.net = 100;
+    p.average_open = 895;
+    fake.manager->on_market(book(700, 200), p, {});
+    const auto m = fake.manager->status().management;
+    EXPECT_EQ(m.tp, 910);
+    EXPECT_FALSE(m.sl);
+    EXPECT_TRUE(m.trigger.empty());
+    EXPECT_EQ(m.ticks_hundredths, -1950);
+}
+
+TEST(CryptoMmDriver, OwnLiquidityCannotTriggerAnExitAndDisarmingBlocksIt) {
+    Fake fake;
+    fake.manager->on_market(book(590, 370), flat(), {});
+    ASSERT_TRUE(fake.manager->live_bid());
+    Position p = flat();
+    p.net = 100;
+    p.average_open = fake.manager->live_bid()->price - 100;
+    auto b = book(fake.manager->live_bid()->price, 350, 100);
+    b.yes.push_back({580, 100});
+    fake.manager->on_market(b, p, {});
+    EXPECT_TRUE(fake.manager->status().management.trigger.empty());
+    EXPECT_EQ(fake.manager->status().management.touch, 580);
+    fake.allowed = false;
+    fake.manager->on_market(book(620, 350), p, {});
+    EXPECT_TRUE(fake.manager->status().management.trigger.empty());
+    EXPECT_EQ(fake.sent.size(), 2u);
+}
+
+TEST(CryptoMmDriver, FailedExitsAreBoundedAndNeverResumeMakerOrdersWhileExposed) {
+    Fake fake;
+    auto now = cpm::oms::Clock::now();
+    Position p = flat();
+    p.net = 100;
+    p.average_open = 500;
+    for (int i = 0; i < 5; ++i) {
+        fake.manager->on_market(book(400, 500), p, now);
+        ASSERT_EQ(fake.sent.size(), static_cast<std::size_t>(i + 1));
+        ExecutionReport r;
+        r.cl_ord_id = fake.sent.back().cl_ord_id;
+        r.exec_type = ExecType::Expired;
+        fake.manager->on_report(r);
+        fake.manager->on_market(book(450, 500), p, now + 100ms);
+        EXPECT_EQ(fake.sent.size(), static_cast<std::size_t>(i + 1));
+        now += 1s;
+    }
+    fake.manager->on_market(book(500, 450), p, now);
+    EXPECT_EQ(fake.sent.size(), 5u);
+    EXPECT_NE(fake.manager->last_reason().find("blocked"), std::string::npos);
 }
 
 TEST(CryptoMmDriver, ReQuotesWhenTheMidMoves) {
@@ -1312,9 +1412,19 @@ TEST(CryptoMmLive, QuotesRestOnTheSimulatorAndAreCancelled) {
     hooks.log = [&](const std::string& line) { client_logger.info(line); };
 
     QuoteManager manager(params(4, 100), std::move(hooks));
+    std::mutex report_lock;
+    std::vector<ExecutionReport> reports;
+    const auto drain = [&] {
+        std::lock_guard lock(report_lock);
+        for (const auto& report : reports) manager.on_report(report);
+        reports.clear();
+    };
     client.on_events(cpm::oms::combine_oe(state.callbacks(), [&] {
         cpm::oms::OeCallbacks c;
-        c.report = [&](const ExecutionReport& report) { manager.on_report(report); };
+        c.report = [&](const ExecutionReport& report) {
+            std::lock_guard lock(report_lock);
+            reports.push_back(report);
+        };
         return c;
     }()));
     cpm::oms::OrderLimits limits;
@@ -1358,6 +1468,7 @@ TEST(CryptoMmLive, QuotesRestOnTheSimulatorAndAreCancelled) {
     }
     EXPECT_EQ(state.anomalies(), 0u);
 
+    drain();
     manager.withdraw("end of the test");
     ASSERT_TRUE(eventually(
         [&] {
@@ -1368,6 +1479,40 @@ TEST(CryptoMmLive, QuotesRestOnTheSimulatorAndAreCancelled) {
         },
         5s))
         << client_log.str();
+    ASSERT_TRUE(eventually([&] {
+        drain();
+        return manager.quiescent();
+    }, 5s));
+
+    // Buy at the seeded ask. The bid is exactly ten grid ticks lower.
+    cpm::oms::NewOrder entry;
+    entry.cl_ord_id = "entry";
+    entry.symbol = kSym;
+    entry.side = Side::Buy;
+    entry.quantity = 100;
+    entry.price = 550;
+    entry.time_in_force = cpm::oms::TimeInForce::Ioc;
+    state.record_sent(entry);
+    client.send(entry);
+    ASSERT_TRUE(eventually([&] {
+        const auto held = state.position(kSym);
+        return held && held->net == 100;
+    }, 5s)) << client_log.str();
+    drain();
+    manager.on_market(book(450, 450), *state.position(kSym), {});
+    ASSERT_EQ(manager.status().management.trigger, "SL");
+    ASSERT_TRUE(eventually([&] {
+        drain();
+        return manager.quiescent() && state.position(kSym)->net == 0;
+    }, 5s)) << client_log.str();
+    manager.on_market(book(450, 450), *state.position(kSym), {});
+    EXPECT_TRUE(manager.live_bid() && manager.live_ask());
+    EXPECT_TRUE(manager.status().management.trigger.empty());
+    manager.withdraw("simulator cleanup");
+    ASSERT_TRUE(eventually([&] {
+        drain();
+        return manager.quiescent();
+    }, 5s));
     client.stop();
     sim.stop();
 }
@@ -1405,19 +1550,7 @@ Params guarded(std::int64_t threshold_ticks) {
 // The venue confirming the cancels. Nothing new goes out until it does -
 // the manager will not replace a quote whose cancel is still in flight -
 // so a test that skips this is testing the wrong thing.
-void confirm_cancels(Fake& fake) {
-    for (const auto& request : fake.cancels) {
-        ExecutionReport report;
-        report.cl_ord_id = request.cl_ord_id;
-        report.orig_cl_ord_id = request.orig_cl_ord_id;
-        report.exec_type = ExecType::Canceled;
-        report.status = OrdStatus::Canceled;
-        report.symbol = kSym;
-        report.side = request.side;
-        fake.manager->on_report(report);
-    }
-    fake.cancels.clear();
-}
+
 
 }  // namespace
 

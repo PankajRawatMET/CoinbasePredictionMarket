@@ -19,6 +19,8 @@ struct DesiredQuotes {
     std::string round_reason;
 };
 
+void size_quotes(DesiredQuotes& out, Price bid, Price ask, Qty quantity, Qty net, Qty limit);
+
 struct QuoteSettings {
     std::string symbol;
     int requote_threshold_ticks = 1;  // 0 replaces on any grid-price change
@@ -30,11 +32,13 @@ class QuoteReconciler {
 public:
     using Hooks = StrategyHooks;
     QuoteReconciler(QuoteSettings settings, Hooks hooks);
+    // True while an exit owns the order path, including cancellation and retries.
+    bool manage(const InstrumentView&, const Position&, Clock::time_point, Qty limit, int tp, int sl);
     void update(const DesiredQuotes& desired);
     void on_report(const ExecutionReport& report);
     void withdraw(const std::string& why);
     void abandon(const std::string& why);
-    bool quiescent() const { return !bid_ && !ask_; }
+    bool quiescent() const { return !bid_ && !ask_ && exit_id_.empty(); }
     std::optional<Quote> live_bid() const;
     std::optional<Quote> live_ask() const;
     std::vector<LiveLeg> legs() const;
@@ -72,6 +76,11 @@ protected:
     std::string last_reason_;
 
 private:
+    PositionStatus management_;
+    std::string exit_id_;
+    Clock::time_point retry_after_{};
+    int failures_ = 0;
+    Qty last_attempt_net_ = 0;
     bool bid_paused_ = false;
     bool ask_paused_ = false;
 };

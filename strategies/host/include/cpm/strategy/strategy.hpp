@@ -120,12 +120,26 @@ struct StrategyHooks {
     // does not care.
     std::function<void(const std::string&)> log;
     std::function<void(const std::string&)> log_quote_pause;
+    std::chrono::milliseconds max_exit_book_age{0};
+    // Production sends recheck the pass's position under the OMS order lock.
+    std::function<std::string(const NewOrder&, Qty)> send_at_position;
+    Qty max_exit_quantity = 0;
+    Amount max_exit_notional = 0;
 };
 
 // What a strategy says about itself. Deliberately flat and kind-agnostic: the
 // host copies it out and the GUI renders it without knowing what produced it,
 // which is what lets a second strategy kind be added without touching either.
+struct PositionStatus {
+    std::string mode;
+    std::string trigger;
+    std::optional<Price> tp, sl, touch;
+    std::optional<std::int64_t> ticks_hundredths;
+    Qty net = 0;
+};
+
 struct StrategyStatus {
+    PositionStatus management;
     std::vector<LiveLeg> legs;
     // Why it is not acting, for the operator. Empty while it is.
     std::string reason;

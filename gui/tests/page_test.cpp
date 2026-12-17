@@ -91,7 +91,8 @@ TEST(Page, EveryFieldThePageReadsIsInTheSnapshot) {
     const auto& strategy = strategies->items[0];
     expect_fields(strategy,
                   {"id", "kind", "target", "state", "armed", "note", "reason", "symbols", "legs",
-                   "counts"},
+                   "position_mode", "managed_net", "exit_trigger", "exit_touch", "pnl_ticks",
+                   "tp_price", "sl_price", "counts"},
                   "a strategy");
     expect_fields(*strategy.find("counts"), {"placed", "cancelled", "fills"}, "the counts");
     ASSERT_FALSE(strategy.find("legs")->items.empty()) << "an armed strategy should be quoting";
@@ -110,7 +111,7 @@ TEST(Page, EveryFieldThePageReadsIsInTheSnapshot) {
     ASSERT_FALSE(positions->items.empty());
     expect_fields(positions->items[0],
                   {"symbol", "net", "bought", "sold", "cash", "bought_value", "sold_value",
-                   "fees", "fills", "settlement_payout", "status", "exit_price",
+                   "average_open", "fees", "fills", "settlement_payout", "status", "exit_price",
                    "exit_available", "exit_refusal"},
                   "a position");
 
@@ -209,7 +210,10 @@ TEST(Page, IsOnePagePerThingTheOperatorIsDoing) {
     // switch are above the nav and on all of them.
     const auto header = page.find("</header>");
     ASSERT_NE(header, std::string::npos);
-    const auto top = page.substr(0, header);
+    // Inspect the header markup alone. CSS above it also names data-view.
+    const auto start = page.find("<header>");
+    ASSERT_LT(start, header);
+    const auto top = page.substr(start, header - start);
     EXPECT_TRUE(contains(top, "id=\"stop-all\""));
     EXPECT_TRUE(contains(top, "id=\"pill-state\""));
     EXPECT_TRUE(contains(top, "id=\"nav\""));
@@ -303,6 +307,11 @@ TEST(Page, ShowsTheControlsTheStageIsFor) {
     EXPECT_FALSE(contains(page, "id=\"strategies\""));
     EXPECT_TRUE(contains(page, "id=\"books\""));
     EXPECT_TRUE(contains(page, "id=\"positions\""));
+    EXPECT_TRUE(contains(page, "position.average_open"));
+    EXPECT_TRUE(contains(page, "owner.pnl_ticks"));
+    EXPECT_TRUE(contains(page, "strategy.position_mode"));
+    EXPECT_TRUE(contains(page, "triggerPrice('tp_price', 'take-profit-ticks')"));
+    EXPECT_TRUE(contains(page, "triggerPrice('sl_price', 'stop-loss-ticks')"));
     EXPECT_TRUE(contains(page, "id=\"halt\""));
     EXPECT_TRUE(contains(page, "id=\"stop-all\""));
     // A halt is terminal, and the page must not suggest a way out of it that

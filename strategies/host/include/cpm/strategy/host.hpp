@@ -167,6 +167,7 @@ private:
         std::string kind;
         std::string target;
         ParamValues params;
+        Qty pass_net = 0;
         std::vector<std::string> symbols;
         std::unique_ptr<IStrategy> strategy;
         RunState state = RunState::Stopped;

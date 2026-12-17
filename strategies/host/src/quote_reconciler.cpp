@@ -50,6 +50,7 @@ void QuoteReconciler::log_quote_availability(bool quoting_bid, bool quoting_ask,
 StrategyStatus QuoteReconciler::status() const {
     StrategyStatus out;
     out.legs = legs();
+    out.management = management_;
     out.reason = last_reason_;
     out.passes = passes_;
     out.passes_without_target = passes_without_quotes_;
@@ -164,6 +165,14 @@ void QuoteReconciler::reconcile_side(Side side, const std::optional<Quote>& desi
 
 
 void QuoteReconciler::on_report(const ExecutionReport& report) {
+    if (!exit_id_.empty() && report.cl_ord_id == exit_id_) {
+        using oms::ExecType;
+        if (report.exec_type == ExecType::Trade) ++fills_;
+        if ((report.exec_type == ExecType::Trade && report.leaves_quantity == 0) ||
+            report.exec_type == ExecType::Expired || report.exec_type == ExecType::Canceled ||
+            report.exec_type == ExecType::Rejected) exit_id_.clear();
+        return;
+    }
     // A report belongs to a quote by its ClOrdID, or by the OrigClOrdID a
     // cancel's report carries (OE-O2).
     const auto matches = [&](const std::optional<LiveQuote>& quote) {

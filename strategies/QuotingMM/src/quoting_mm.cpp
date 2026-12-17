@@ -20,11 +20,6 @@ std::string decimal(double value, int precision) {
     return out.str();
 }
 
-bool inventory_limit(const Position& position, const QuotingMmParams& p) {
-    return p.max_inventory > 0 &&
-           (position.net >= p.max_inventory || position.net <= -p.max_inventory);
-}
-
 double prediction_z(double probability) {
     double low = -20, high = 20;
     for (int i = 0; i < 44; ++i) {
@@ -156,11 +151,6 @@ void PricingCalibration::update(PricingSecond now, double x, double scale, doubl
 DesiredQuotes quoting_mm_quotes(double fair, const InstrumentView& book,
                                  const Position& position, const QuotingMmParams& p) {
     DesiredQuotes out;
-    if (inventory_limit(position, p)) {
-        out.stop = true;
-        out.reason = "inventory limit reached: net " + cpm::format_signed(position.net, cpm::kQtyScale);
-        return out;
-    }
     if (!std::isfinite(fair) || fair < 0 || fair > 1) {
         out.reason = "invalid model probability";
         return out;
@@ -190,28 +180,21 @@ DesiredQuotes quoting_mm_quotes(double fair, const InstrumentView& book,
     // quoting obligation that is not available, and neither is sliding the
     // pair, which would post prices the model does not believe. So it stands
     // aside and says so until the book leaves room.
-    if (!book.no.empty() && bid >= kPriceOne - book.no.front().price) {
+    if (!(p.max_inventory > 0 && position.net >= p.max_inventory) &&
+        !book.no.empty() && bid >= kPriceOne - book.no.front().price) {
         out.reason = "a " + std::to_string(p.spread_ticks) +
                      "-tick market would bid at or through the best offer (" +
                      format_price(kPriceOne - book.no.front().price) + ")";
         return out;
     }
-    if (!book.yes.empty() && ask <= book.yes.front().price) {
+    if (!(p.max_inventory > 0 && position.net <= -p.max_inventory) &&
+        !book.yes.empty() && ask <= book.yes.front().price) {
         out.reason = "a " + std::to_string(p.spread_ticks) +
                      "-tick market would offer at or through the best bid (" +
                      format_price(book.yes.front().price) + ")";
         return out;
     }
-    Qty buy_qty = p.quantity, sell_qty = p.quantity;
-    if (p.max_inventory > 0) {
-        // The reconciler keeps at most one live order per side and waits for
-        // cancel confirmation. Cap that order's leaves by worst-case fills
-        // on its side; do not assume the opposing order fills first.
-        buy_qty = std::min(buy_qty, p.max_inventory - position.net);
-        sell_qty = std::min(sell_qty, p.max_inventory + position.net);
-    }
-    if (buy_qty > 0) out.bid = Quote{bid, buy_qty};
-    if (sell_qty > 0) out.ask = Quote{ask, sell_qty};
+    size_quotes(out, bid, ask, p.quantity, position.net, p.max_inventory);
     return out;
 }
 
@@ -415,14 +398,13 @@ void QuotingMm::on_market(const InstrumentView& book, const Position& position, 
     ++passes_;
     ++passes_without_target_;
     last_now_ = now;
-    // Inventory is checked even when pricing inputs or the book are unavailable.
-    if (inventory_limit(position, params_)) {
-        auto desired = quoting_mm_quotes(0.5, book, position, params_);
-        reason_ = desired.reason;
-        orders_.update(desired);
+    if (before_close(now)) return;
+    if (orders_.manage(book, position, now, params_.max_inventory, params_.take_profit_ticks,
+                       params_.stop_loss_ticks)) {
+        reason_ = orders_.last_reason();
+        target_fair_.reset();
         return;
     }
-    if (before_close(now)) return;
     if (!reference_.usable() || reference_.mid <= 0) {
         stand_aside("waiting for a fresh underlying reference and tick size");
         return;
@@ -536,7 +518,8 @@ ParamSchema quoting_mm_schema() {
     add("symbol", Type::Text, "", "", "", "dated 15-minute instrument or series");
     add("width-ticks", Type::Int, "4", "1", "500", "spread in prediction-market grid steps");
     add("qty", Type::Decimal, "1", "0.01", "10000", "contracts per side, capped by remaining inventory capacity", cpm::kQtyScale);
-    add("max-inventory", Type::Decimal, "5", "0", "1000000", "stop at this absolute net position; 0 disables", cpm::kQtyScale);
+    add("max-inventory", Type::Decimal, "5", "0", "1000000", "quote only the reducing side at this absolute position; 0 disables", cpm::kQtyScale);
+    add_exit_params(schema);
     add("vol-lookback-minutes", Type::Int, "20", "2", "1440", "legacy setting accepted for saved strategies, model uses 20 and 120 minutes");
     add("correction-factor", Type::Decimal, "1", "0.000001", "1000", "legacy setting accepted for saved strategies, model calibrates automatically", 6);
     add("fair-value-move-threshold", Type::Int, "1", "1", "500", "legacy setting accepted for saved strategies, model reprices on grid changes");
@@ -557,6 +540,8 @@ QuotingMmParams quoting_mm_params(const ParamValues& values) {
     p.symbol = param_text(values, "symbol");
     p.spread_ticks = static_cast<int>(param_int(values, "width-ticks"));
     p.quantity = param_decimal(values, "qty", cpm::kQtyScale);
+    p.take_profit_ticks = static_cast<int>(param_int(values, "take-profit-ticks"));
+    p.stop_loss_ticks = static_cast<int>(param_int(values, "stop-loss-ticks"));
     p.max_inventory = param_decimal(values, "max-inventory", cpm::kQtyScale);
     p.correction = static_cast<double>(param_decimal(values, "correction-factor", 6)) / 1000000;
     p.fair_move_ticks = static_cast<int>(param_int(values, "fair-value-move-threshold"));

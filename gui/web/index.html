@@ -90,6 +90,8 @@
   .halt { background: #4a1414; color: #ffd9d9; border-bottom: 1px solid #7d2c2c; }
   .halt small { display: block; font-weight: 400; color: #ffb4b4; }
   .flash { background: #3a2a10; color: #ffe6b8; border-bottom: 1px solid #6b5010; }
+  .logbody .line.profit, td.profit { color: var(--good); }
+  .logbody .line.loss, td.loss { color: var(--bad); }
   .leg.buy { color: var(--good); }
   .leg.sell { color: var(--accent); }
   .leg.cancelling { color: var(--warn); }
@@ -344,7 +346,11 @@
         <thead>
           <tr>
             <th>symbol</th>
-            <th class="num">net</th><th class="num">bought</th><th class="num">sold</th>
+            <th class="num">net</th>
+            <th class="num">avg open %</th><th class="num">exit touch %</th>
+            <th class="num">P&amp;L ticks</th><th class="num">TP %</th><th class="num">SL %</th>
+            <th>position mode</th>
+            <th class="num">bought</th><th class="num">sold</th>
             <th class="num">cash</th><th class="num">fees</th><th class="num">fills</th>
             <th class="num">settlement</th>
             <th class="num">mark</th><th class="num">realized</th>
@@ -355,7 +361,7 @@
         <tbody></tbody>
         <tfoot>
           <tr id="pnl-total">
-            <th colspan="8">total</th>
+            <th colspan="14">total</th>
             <th class="num"></th><th class="num"></th><th class="num"></th><th class="num"></th>
             <th></th>
           </tr>
@@ -858,8 +864,29 @@
     return box;
   }
 
+  function positionMode(strategy) {
+    if (!strategy.armed) return 'Disarmed';
+    if (!strategy.exit_trigger && strategy.reason && !strategy.legs.length)
+      return 'Paused · ' + strategy.reason;
+    return strategy.position_mode || 'Waiting for market';
+  }
+
+  function updateMode(node, strategy) {
+    var mode = positionMode(strategy);
+    node.textContent = 'Position mode · ' + mode +
+      (strategy.armed && strategy.position_mode ? '   |   Net ' + show(strategy.managed_net) : '');
+    node.className = 'tag ' + (!strategy.armed ? '' :
+      (strategy.exit_trigger === 'SL' || mode.indexOf('blocked') >= 0 ? 'halted' :
+       (mode === 'Two-sided' ? 'running' : 'stopping')));
+    node.title = strategy.reason || '';
+  }
+
   function strategyStatus(strategy) {
     var line = el('div', 'status');
+    var mode = el('span');
+    mode.id = 'mode-' + strategy.id;
+    updateMode(mode, strategy);
+    line.appendChild(mode);
     var diagnostics = strategy.diagnostics || {};
     var names = Object.keys(diagnostics);
     if (names.length) {
@@ -905,6 +932,8 @@
     var host = document.getElementById('strategy-rows');
     // Refresh model values without rebuilding controls or closing details.
     snapshot.strategies.forEach(function (strategy) {
+      var mode = document.getElementById('mode-' + strategy.id);
+      if (mode) updateMode(mode, strategy);
       var values = document.getElementById('model-' + strategy.id);
       if (values) fillModelDiagnostics(values, strategy.diagnostics || {});
     });
@@ -1317,6 +1346,24 @@
       var row = el('tr');
       cell(row, position.symbol);
       cell(row, position.net, 'num');
+      var owner = snapshot.strategies.find(function (s) {
+        return s.armed && s.symbols.indexOf(position.symbol) >= 0;
+      });
+      var active = owner && Number(position.net) !== 0 &&
+        Number(owner.managed_net) === Number(position.net) && position.settlement_payout == null;
+      var ticks = active ? owner.pnl_ticks : null;
+      function triggerPrice(key, param) {
+        if (!active) return null;
+        if (Number(owner.params[param]) === 0) return 'Off';
+        return owner[key] == null && position.average_open != null ? 'Out of range' : owner[key];
+      }
+      cell(row, position.average_open, 'num');
+      cell(row, active ? owner.exit_touch : null, 'num');
+      cell(row, Number(ticks) > 0 ? '+' + ticks : ticks,
+           'num ' + (Number(ticks) > 0 ? 'profit' : Number(ticks) < 0 ? 'loss' : ''));
+      cell(row, triggerPrice('tp_price', 'take-profit-ticks'), 'num');
+      cell(row, triggerPrice('sl_price', 'stop-loss-ticks'), 'num');
+      cell(row, owner ? positionMode(owner) : 'Unmanaged');
       cell(row, position.bought, 'num');
       cell(row, position.sold, 'num');
       cell(row, position.cash, 'num');
@@ -1794,6 +1841,8 @@
       if (line.seq <= lastLogSeq) return;
       lastLogSeq = line.seq;
       var row = el('div', 'line ' + line.level);
+      if (/\bTP (hit|complete)\b/.test(line.text)) row.classList.add('profit');
+      if (/\bSL (hit|complete)\b/.test(line.text)) row.classList.add('loss');
       row.appendChild(el('span', 'at', line.at));
       row.appendChild(document.createTextNode(' '));
       row.appendChild(el('span', 'lvl', (line.level + '    ').slice(0, 5)));

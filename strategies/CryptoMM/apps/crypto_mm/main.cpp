@@ -52,6 +52,7 @@ struct Args {
 
 void usage() {
     std::cerr << "usage: crypto_mm --symbol SYMBOL [--width-ticks N] [--qty Q]\n"
+                 "                 [--take-profit-ticks N] [--stop-loss-ticks N]\n"
                  "                 [--max-inventory Q] [--requote-threshold N]\n"
                  "                 [--withdraw-before SECS] [--ticks GRID]\n"
                  "                 [--duration SECS]\n"
@@ -186,9 +187,17 @@ int main(int argc, char** argv) {
         cpm::strategy::StrategyHooks venue;
         venue.can_submit = [&] { return args.allow_orders && reconciler.submission_allowed(); };
         venue.orders_permitted = [&] { return args.allow_orders; };
-        venue.send = [&](const cpm::oms::NewOrder& order) {
-            orders.record_sent(order);
-            return oe.send(order);
+        venue.max_exit_quantity = quantity * 2;
+        venue.max_exit_notional = quantity * cpm::kPriceOne * 10;
+        venue.max_exit_book_age = std::chrono::seconds(30);
+        venue.send_at_position = [&](const cpm::oms::NewOrder& order, cpm::Qty net) {
+            orders.reserve_managed_order(order, net);
+            try {
+                return oe.send(order);
+            } catch (...) {
+                orders.discard_unsent(order.cl_ord_id);
+                throw;
+            }
         };
         venue.cancel = [&](const cpm::oms::CancelOrder& request) {
             orders.record_cancel_sent(request);

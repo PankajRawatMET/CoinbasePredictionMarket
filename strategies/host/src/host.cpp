@@ -91,7 +91,7 @@ StrategyHooks StrategyHost::hooks_for(Entry& entry) const {
     // The id goes to the owner on the way past, so the record files can say
     // which strategy an order came from. Only the ids we mint are named: a
     // cancel's own ClOrdID here, and the order's when it was sent.
-    // A strategy that has decided it is done - at its inventory limit, say.
+    // A strategy that has decided it is done.
     // Recorded here and acted on by tick(), because this is called from
     // inside the pass and the host's lock is already held.
     hooks.stop_me = [target](const std::string& why) {
@@ -121,10 +121,15 @@ StrategyHooks StrategyHost::hooks_for(Entry& entry) const {
             log(log_tag(target->id, target->symbols) + line);
         };
     }
+    if (const auto checked = venue_.send_at_position) {
+        hooks.send = [checked, target](const NewOrder& order) {
+            return checked(order, target->pass_net);
+        };
+    }
     if (venue_.attribute) {
         const std::string id = entry.id;
         const auto attribute = venue_.attribute;
-        if (const auto send = venue_.send) {
+        if (const auto send = hooks.send) {
             hooks.send = [send, attribute, id](const NewOrder& order) {
                 attribute(order.cl_ord_id, id);
                 return send(order);
@@ -552,6 +557,7 @@ void StrategyHost::drive(Entry& entry, Clock::time_point now) {
         }
         entry.withdrawn_for_lifecycle = false;
         const auto position = feeds_.position ? feeds_.position(symbol) : Position{};
+        entry.pass_net = position.net;
         entry.strategy->on_market(*view, position, now);
     }
 }

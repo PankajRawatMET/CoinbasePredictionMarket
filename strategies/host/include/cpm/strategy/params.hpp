@@ -70,4 +70,6 @@ const std::string& param_text(const ParamValues& values, const std::string& name
 
 const char* to_string(ParamSpec::Type type);
 
+void add_exit_params(ParamSchema& schema);
+
 }  // namespace cpm::strategy

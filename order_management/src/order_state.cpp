@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <set>
+#include <stdexcept>
 
 namespace cpm::oms {
 namespace {
@@ -35,6 +36,13 @@ int rank(OrdStatus status) {
 }
 
 Amount notional_of(Qty quantity, Price price) { return quantity * price * 10; }
+
+void update_basis(Position& p, Qty delta, Price price) {
+    if (p.net + delta == 0) p.average_open = 0;
+    else if (!p.net || (p.net > 0) != (p.net + delta > 0)) p.average_open = price;
+    else if ((p.net > 0) == (delta > 0))
+        p.average_open += (price - p.average_open) * delta / (p.net + delta);
+}
 
 bool same_fill(const ExecutionReport& left, const ExecutionReport& right) {
     return left.symbol == right.symbol && left.side == right.side &&
@@ -82,23 +90,56 @@ OeCallbacks OrderState::callbacks() {
 void OrderState::record_sent(const NewOrder& order) {
     {
         std::lock_guard lock(mutex_);
-        auto& record = orders_[order.cl_ord_id];
-        if (!record.cl_ord_id.empty()) return;  // already known
-        record.cl_ord_id = order.cl_ord_id;
-        record.symbol = order.symbol;
-        record.side = order.side;
-        record.type = order.type;
-        record.time_in_force = order.time_in_force;
-        record.post_only = order.post_only;
-        record.order_quantity = order.quantity;
-        record.price = order.price;
-        record.leaves_quantity = order.quantity;
-        record.created = Clock::now();
-        record.updated = record.created;
-        // T0: the order is ours until this instant and the venue's after it.
-        record.sent = SteadyClock::now();
+        record_locked(order);
     }
     dispatch();
+}
+
+void OrderState::record_locked(const NewOrder& order) {
+    auto& record = orders_[order.cl_ord_id];
+    if (!record.cl_ord_id.empty()) return;  // already known
+    record.cl_ord_id = order.cl_ord_id;
+    record.symbol = order.symbol;
+    record.side = order.side;
+    record.type = order.type;
+    record.time_in_force = order.time_in_force;
+    record.post_only = order.post_only;
+    record.order_quantity = order.quantity;
+    record.price = order.price;
+    record.leaves_quantity = order.quantity;
+    record.created = Clock::now();
+    record.updated = record.created;
+    // T0: the order is ours until this instant and the venue's after it.
+    record.sent = SteadyClock::now();
+}
+
+void OrderState::reserve_managed_order(const NewOrder& order, std::optional<Qty> expected_net) {
+    const bool exit = order.time_in_force == TimeInForce::Ioc;
+    {
+        std::lock_guard lock(mutex_);
+        const auto held = positions_.find(order.symbol);
+        const Qty net = held == positions_.end() ? 0 : held->second.net;
+        if (expected_net && *expected_net != net)
+            throw std::runtime_error("position changed while pricing");
+        for (const auto& [id, other] : orders_) {
+            if (other.terminal || other.symbol != order.symbol) continue;
+            if (exit || other.side == order.side || other.time_in_force == TimeInForce::Ioc)
+                throw std::runtime_error("waiting for outstanding orders on " + order.symbol);
+        }
+        if (exit) {
+            if ((order.side == Side::Sell ? net : -net) < order.quantity)
+                throw std::runtime_error("position changed before exit");
+        }
+        record_locked(order);
+    }
+    dispatch();
+}
+
+void OrderState::discard_unsent(const std::string& id) {
+    std::lock_guard lock(mutex_);
+    const auto it = orders_.find(id);
+    if (it != orders_.end() && it->second.status == OrdStatus::Unknown &&
+        it->second.last_exec_id.empty()) orders_.erase(it);
 }
 
 void OrderState::record_cancel_sent(const CancelOrder& cancel) {
@@ -165,6 +206,7 @@ void OrderState::apply_fill(OrderRecord& record, const ExecutionReport& report) 
 
     Position& position = positions_[record.symbol];
     position.symbol = record.symbol;
+    update_basis(position, record.side == Side::Buy ? fill.quantity : -fill.quantity, fill.price);
     ++position.fills;
     const Amount notional = notional_of(fill.quantity, fill.price);
     if (record.side == Side::Buy) {
@@ -198,7 +240,7 @@ std::string OrderState::recover_fills(const std::string& symbol,
         }
 
         std::set<FillKey> confirmed;
-        Qty net = 0;
+        Position recovered;
         for (const auto& report : fills) {
             if (report.exec_type != ExecType::Trade || !report.fill || report.symbol != symbol ||
                 report.order_id.empty() || report.order_id == "0" ||
@@ -208,7 +250,9 @@ std::string OrderState::recover_fills(const std::string& symbol,
             const auto& fill = *report.fill;
             const FillKey key{fill.trade_match_id, report.order_id};
             if (!confirmed.insert(key).second) return "duplicate fill in REST history";
-            net += report.side == Side::Buy ? fill.quantity : -fill.quantity;
+            const Qty delta = report.side == Side::Buy ? fill.quantity : -fill.quantity;
+            update_basis(recovered, delta, fill.price);
+            recovered.net += delta;
             if (const auto prior = fills_.find(key);
                 prior != fills_.end() && !same_fill(prior->second, report)) {
                 return "REST and FIX disagree on fill " + fill.trade_match_id;
@@ -219,7 +263,7 @@ std::string OrderState::recover_fills(const std::string& symbol,
                 return "a FIX fill is missing from REST history";
             }
         }
-        if (net != venue_net) return "REST fill history disagrees with the open position";
+        if (recovered.net != venue_net) return "REST fill history disagrees with the open position";
 
         for (const auto& report : fills) {
             if (!fills_.try_emplace({report.fill->trade_match_id, report.order_id}, report).second)
@@ -238,6 +282,8 @@ std::string OrderState::recover_fills(const std::string& symbol,
                 applied_.push_back(std::move(applied));
             }
         }
+        // FIX may already have supplied the newest trades before older REST fills.
+        if (!fills.empty()) positions_.at(symbol).average_open = recovered.average_open;
     }
     dispatch();
     return {};

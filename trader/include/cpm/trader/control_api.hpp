@@ -74,6 +74,7 @@ struct BookView {
 };
 
 struct PositionView {
+    std::optional<std::int64_t> average_open;  // millionths of a dollar
     std::string symbol;
     Qty net = 0;
     Qty bought = 0;

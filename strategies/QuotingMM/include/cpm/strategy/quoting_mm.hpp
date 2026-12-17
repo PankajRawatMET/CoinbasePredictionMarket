@@ -29,6 +29,8 @@ struct QuotingMmParams {
     int spread_ticks = 4;
     Qty quantity = 100;
     Qty max_inventory = 500;
+    int take_profit_ticks = 10;
+    int stop_loss_ticks = 10;
     // Explicit static inputs for direct callers. The registry uses live pricing.
     double sigma = 0;
     cpm::binance::Price warmup_opening = 0;

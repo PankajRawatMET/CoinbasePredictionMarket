@@ -194,21 +194,7 @@ DesiredQuotes desired_quotes(const InstrumentView& book, const Position& positio
         return out;
     }
 
-    // Inventory: at the limit the strategy is done. Both sides come off and
-    // it stops itself - it does not go on quoting the reducing side, because
-    // a position at the limit is the operator's to decide about. The
-    // position is signed in YES contracts.
-    const bool too_long = params.max_inventory > 0 && position.net >= params.max_inventory;
-    const bool too_short = params.max_inventory > 0 && position.net <= -params.max_inventory;
-    if (too_long || too_short) {
-        out.stop = true;
-        out.reason = std::string(too_long ? "long" : "short") + " inventory limit reached: net " +
-                     cpm::format_signed(position.net, cpm::kQtyScale) + " of " +
-                     cpm::format_qty(params.max_inventory);
-        return out;
-    }
-    out.bid = Quote{bid, params.quantity};
-    out.ask = Quote{ask, params.quantity};
+    size_quotes(out, bid, ask, params.quantity, position.net, params.max_inventory);
     return out;
 }
 
@@ -278,8 +264,9 @@ void QuoteManager::on_reference(const cpm::binance::ReferenceView& reference,
 
 void QuoteManager::on_market(const InstrumentView& book, const Position& position,
                              Clock::time_point now) {
-    (void)now;
     ++passes_;
+    if (manage(book, position, now, params_.max_inventory, params_.take_profit_ticks,
+               params_.stop_loss_ticks)) return;
     last_book_time_ = book.book_time;
 
     // The guard, before anything is priced. Both of these end the pass: a
@@ -328,19 +315,6 @@ void QuoteManager::on_market(const InstrumentView& book, const Position& positio
     const bool may_send = !hooks_.can_submit || hooks_.can_submit();
     announce(book, desired, may_send);
 
-    // The inventory limit ends the run. The host takes the quotes off and
-    // moves the row to Stopping on its way out of this pass, so nothing is
-    // placed here and nothing is cancelled twice. With no hook to ask - the
-    // one-shot crypto_mm binary has none - the quotes still come off, which
-    // is as far as a strategy with no owner can go.
-    if (desired.stop) {
-        if (hooks_.stop_me) {
-            hooks_.stop_me(desired.reason);
-        } else {
-            withdraw(desired.reason);
-        }
-        return;
-    }
     if (!may_send) {
         // Reconciling, halted, or a dry run. Quotes already live are left to
         // the reconciler's mass cancel rather than fought over from here.
@@ -391,9 +365,10 @@ ParamSchema crypto_mm_schema() {
     inventory.min = "0";
     inventory.max = "1000000";
     inventory.help =
-        "stop the strategy at this net position, long or short; 0 disables the check";
+        "quote only the reducing side at this absolute position; 0 disables";
     schema.push_back(std::move(inventory));
 
+    add_exit_params(schema);
     ParamSpec threshold;
     threshold.name = "requote-threshold";
     threshold.type = ParamSpec::Type::Int;
@@ -447,6 +422,8 @@ Params crypto_mm_params(const ParamValues& values) {
     params.symbol = param_text(values, "symbol");
     params.spread_ticks = static_cast<int>(param_int(values, "width-ticks"));
     params.quantity = param_decimal(values, "qty", cpm::kQtyScale);
+    params.take_profit_ticks = static_cast<int>(param_int(values, "take-profit-ticks"));
+    params.stop_loss_ticks = static_cast<int>(param_int(values, "stop-loss-ticks"));
     params.max_inventory = param_decimal(values, "max-inventory", cpm::kQtyScale);
     params.requote_threshold_ticks = static_cast<int>(param_int(values, "requote-threshold"));
     // The schema has already refused anything else.
@@ -505,14 +482,7 @@ bool CryptoMm::quiescent() const { return manager_.quiescent(); }
 std::vector<std::string> CryptoMm::symbols() const { return {params_.symbol}; }
 
 StrategyStatus CryptoMm::status() const {
-    StrategyStatus status;
-    status.legs = manager_.legs();
-    status.reason = manager_.last_reason();
-    status.passes = manager_.passes();
-    status.passes_without_target = manager_.passes_without_quotes();
-    status.placed = manager_.quotes_placed();
-    status.cancelled = manager_.quotes_cancelled();
-    status.fills = manager_.fills();
+    auto status = manager_.status();
     return status;
 }
 

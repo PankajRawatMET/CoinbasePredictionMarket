@@ -42,15 +42,10 @@ struct Params {
     int spread_ticks = 4;
     // How much to show on each side (the "y"), in hundredths of a contract.
     Qty quantity = 100;
-    // Stop the strategy once the net position reaches this, long or short,
-    // so it cannot accumulate without limit. 0 disables the check.
-    //
-    // It stops rather than quoting only the reducing side: a position at the
-    // limit is the operator's to decide about, and a strategy that went on
-    // working it off by itself would be making that decision for them. What
-    // it leaves behind is the position - nothing flattens it, and the row
-    // stays on the page with its feed up, saying why it stopped.
+    // At the limit only the reducing side may quote. Zero disables the cap.
     Qty max_inventory = 500;
+    int take_profit_ticks = 10;
+    int stop_loss_ticks = 10;
     // Re-quote only when the target has moved at least this many ticks, so a
     // one-tick flicker does not cause a cancel and replace on every update.
     int requote_threshold_ticks = 1;

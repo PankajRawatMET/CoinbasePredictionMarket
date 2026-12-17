@@ -162,4 +162,19 @@ const std::string& param_text(const ParamValues& values, const std::string& name
     return it->second;
 }
 
+void add_exit_params(ParamSchema& schema) {
+    for (bool profit : {true, false}) {
+        ParamSpec spec;
+        spec.name = profit ? "take-profit-ticks" : "stop-loss-ticks";
+        spec.label = profit ? "TP (ticks)" : "SL (ticks)";
+        spec.type = ParamSpec::Type::Int;
+        spec.default_value = "10";
+        spec.min = "0";
+        spec.max = "280";
+        spec.help = std::string(profit ? "Take profit" : "Stop loss") +
+                    " in market ticks from average entry. 0 disables this exit.";
+        schema.push_back(spec);
+    }
+}
+
 }  // namespace cpm::strategy

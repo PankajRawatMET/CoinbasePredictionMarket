@@ -1,6 +1,7 @@
 #include "cpm/trader/trader.hpp"
 
 #include "fill_recovery.hpp"
+#include <cmath>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -217,9 +218,17 @@ Trader::Trader(TraderOptions options, const cpm::strategy::StrategyRegistry& reg
                     return options_.allow_orders && reconciler_ && reconciler_->submission_allowed();
                 };
                 hooks.orders_permitted = [this] { return options_.allow_orders; };
-                hooks.send = [this](const cpm::oms::NewOrder& order) {
-                    orders_.record_sent(order);
-                    return oe_.send(order);
+                hooks.max_exit_quantity = options_.limits.max_quantity;
+                hooks.max_exit_notional = options_.limits.max_notional;
+                hooks.max_exit_book_age = options_.stale_after;
+                hooks.send_at_position = [this](const cpm::oms::NewOrder& order, Qty net) {
+                    orders_.reserve_managed_order(order, net);
+                    try {
+                        return oe_.send(order);
+                    } catch (...) {
+                        orders_.discard_unsent(order.cl_ord_id);
+                        throw;
+                    }
                 };
                 hooks.cancel = [this](const cpm::oms::CancelOrder& request) {
                     orders_.record_cancel_sent(request);
@@ -381,6 +390,8 @@ Trader::Trader(TraderOptions options, const cpm::strategy::StrategyRegistry& reg
             PositionView view;
             view.symbol = position.symbol;
             view.net = position.net;
+            if (position.net && position.average_open > 0)
+                view.average_open = std::llround(position.average_open * 1000);
             view.bought = position.bought;
             view.sold = position.sold;
             view.cash = position.cash;
@@ -459,10 +470,11 @@ Trader::Trader(TraderOptions options, const cpm::strategy::StrategyRegistry& reg
             std::lock_guard lock(attribution_mutex_);
             attribution_[order.cl_ord_id] = kOperatorId;
         }
-        orders_.record_sent(order);
         try {
+            orders_.reserve_managed_order(order);
             oe_.send(order);
         } catch (const std::exception& e) {
+            orders_.discard_unsent(order.cl_ord_id);
             // The client refused it - a limit, or a rule the gateway would
             // enforce on receipt. Nothing went to the wire, so this is a
             // refusal to show the operator and not a halt.

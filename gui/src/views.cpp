@@ -70,6 +70,14 @@ void write_strategy(JsonWriter& out, const StrategyInfo& strategy) {
     out.field("feed", strategy.feed);
     out.field("note", strategy.note);
     out.field("reason", strategy.status.reason);
+    const auto& m = strategy.status.management;
+    out.field("position_mode", m.mode);
+    out.field("exit_trigger", m.trigger);
+    out.field_qty("managed_net", m.net);
+    out.field_percent("tp_price", m.tp);
+    out.field_percent("sl_price", m.sl);
+    out.field_percent("exit_touch", m.touch);
+    out.field_scaled("pnl_ticks", m.ticks_hundredths, 2);
     out.key("diagnostics").object_begin();
     for (const auto& [name, value] : strategy.status.diagnostics) out.field(name, value);
     out.object_end();
@@ -152,6 +160,7 @@ void write_position(JsonWriter& out, const PositionView& position) {
     out.object_begin();
     out.field("symbol", position.symbol);
     out.field_qty("net", position.net);
+    out.field_scaled("average_open", position.average_open, 4);
     out.field_qty("bought", position.bought);
     out.field_qty("sold", position.sold);
     out.field_scaled("cash", position.cash, kAmtScale);

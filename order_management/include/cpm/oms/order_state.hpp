@@ -93,6 +93,8 @@ struct OrderRecord {
 struct Position {
     std::string symbol;
     Qty net = 0;
+    // Price units (thousandths), retaining fractional ticks across reductions.
+    long double average_open = 0;
     Qty bought = 0;
     Qty sold = 0;
     // Signed cash: what was paid out buying, less what was received selling,
@@ -168,6 +170,9 @@ public:
     // before any New - or a BusinessMessageReject, which carries no report at
     // all - can still be attributed to it.
     void record_sent(const NewOrder& order);
+    // Reserve the symbol under the position lock before a manual or strategy send.
+    void reserve_managed_order(const NewOrder& order, std::optional<Qty> expected_net = {});
+    void discard_unsent(const std::string& id);
     void record_cancel_sent(const CancelOrder& cancel);
 
     // REST history contains trades, with no FIX order lifecycle or replay cursor.
@@ -197,6 +202,7 @@ private:
     void apply_fill(OrderRecord& record, const ExecutionReport& report);
     void dispatch();
 
+    void record_locked(const NewOrder& order);
     mutable std::mutex mutex_;
     std::map<std::string, OrderRecord> orders_;
     // A cancel we sent: the order it was for, so a CancelReject can be

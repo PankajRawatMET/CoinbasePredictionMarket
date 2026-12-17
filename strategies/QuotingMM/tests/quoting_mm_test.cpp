@@ -273,7 +273,10 @@ TEST(QuotingMmQuotes, CapsWorstCaseExposureAndStopsAtTheLimitEvenWithoutABook) {
     position.net = 500;
     auto b = empty_book();
     b.book_valid = false;
-    EXPECT_TRUE(quoting_mm_quotes(0.5, b, position, parameters()).stop);
+    EXPECT_FALSE(quoting_mm_quotes(0.5, b, position, parameters()).stop);
+    q = quoting_mm_quotes(0.5, empty_book(), position, parameters());
+    EXPECT_FALSE(q.bid);
+    EXPECT_TRUE(q.ask);
 }
 
 TEST(QuotingMm, PlacesTwoPostOnlyQuotesOnAnEmptyBook) {
@@ -486,12 +489,24 @@ TEST(QuotingMm, FillsReplenishAndCancelReportsCanMatchOriginalIds) {
     EXPECT_TRUE(f.strategy->quiescent());
 }
 
-TEST(QuotingMm, InventoryStopsEvenWhenReferenceIsNotReady) {
+TEST(QuotingMm, InventoryWaitsForReferenceWithoutStopping) {
     Fixture f;
     f.position.net = 500;
     f.strategy->on_market(f.book, f.position, f.now);
-    EXPECT_FALSE(f.stop_reason.empty());
+    EXPECT_TRUE(f.stop_reason.empty());
     EXPECT_TRUE(f.sent.empty());
+}
+
+TEST(QuotingMm, StopLossDoesNotNeedAnUnderlyingReference) {
+    Fixture f;
+    f.position.net = -100;
+    f.position.average_open = 500;
+    f.book.no.push_back({400, 100});
+    f.strategy->on_market(f.book, f.position, f.now);
+    ASSERT_EQ(f.sent.size(), 1u);
+    EXPECT_EQ(f.sent.front().side, cpm::oms::Side::Buy);
+    EXPECT_EQ(f.sent.front().price, 600);
+    EXPECT_EQ(f.strategy->status().management.trigger, "SL");
 }
 
 TEST(QuotingMm, SubmissionGateAndPreWireRefusalsAreRespected) {
@@ -513,6 +528,9 @@ TEST(QuotingMmSchema, AcceptsLegacySettingsAndRejectsInvalidInputs) {
     register_quoting_mm(registry, venue_for_tests());
     const auto bare = registry.create({"QuotingMM", {{"symbol", kSymbol}}}, {});
     ASSERT_TRUE(bare.ok()) << bare.error;
+    EXPECT_EQ(bare.values.at("take-profit-ticks"), "10");
+    EXPECT_EQ(bare.values.at("stop-loss-ticks"), "10");
+    EXPECT_FALSE(registry.create({"QuotingMM", {{"symbol", kSymbol}, {"stop-loss-ticks", "-1"}}}, {}).ok());
     EXPECT_EQ(bare.values.at("correction-factor"), "1");
     EXPECT_FALSE(registry.create({"QuotingMM", {{"symbol", kSymbol}, {"correction-factor", "0"}}}, {}).ok());
     EXPECT_FALSE(registry.create({"QuotingMM", {{"symbol", "SIMGAME-123-YES"}, {"correction-factor", "1"}}}, {}).ok());

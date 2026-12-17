@@ -11,6 +11,28 @@ Strategy kinds: **CryptoMM** quotes around the prediction book midpoint;
 **[QuotingMM](strategies/QuotingMM/README.md)** quotes a Student t4 model fair
 value and can make an empty market. Both use the same host and operator UI.
 
+## Position management
+
+CryptoMM and QuotingMM default to 10 ticks each for `take-profit-ticks` and
+`stop-loss-ticks`. Set either to zero to disable that exit. The defaults also
+apply to strategies created without these fields. Review both before arming.
+At `max-inventory`, a long position quotes only the ask and a short position
+quotes only the bid. The normal pricing and withdrawal guards still apply.
+
+The armed strategy monitors the executable bid for longs and ask for shorts,
+excluding its own liquidity. Thresholds count venue price ladder steps from
+weighted average entry, before fees. The UI marks unreachable levels as out of
+range. Exits may trigger on a one-sided or wide book if the exit side is fresh
+and executable. A trigger does not guarantee a fill or execution price.
+
+A trigger withdraws maker orders and waits for confirmation. The strategy
+then sends one IOC limit at a time at the current touch, with at least 500 ms
+between attempts. After five attempts without progress, the strategy blocks
+new quotes and alerts the operator. Stop the strategy and use the Positions
+exit control to manage any residual. Confirmed flat positions return to normal
+quoting while armed. Protection runs in the daemon and pauses during the
+configured pre-close withdrawal. Stopping the daemon leaves no venue stop.
+
 ## What you need
 
 A Linux box with **OpenSSL 3.0** and a **C++20** compiler:
