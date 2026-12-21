@@ -15,8 +15,6 @@ struct DesiredQuotes {
     std::optional<Quote> ask;
     bool stop = false;
     std::string reason;
-    bool rounded_up = false;
-    std::string round_reason;
 };
 
 void size_quotes(DesiredQuotes& out, Price bid, Price ask, Qty quantity, Qty net, Qty limit);

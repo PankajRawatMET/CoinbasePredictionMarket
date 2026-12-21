@@ -5,7 +5,6 @@
 
 namespace cpm::strategy {
 using cpm::oms::Side;
-using cpm::md::tick_at;
 
 QuoteReconciler::QuoteReconciler(QuoteSettings settings, Hooks hooks)
     : settings_(std::move(settings)), hooks_(std::move(hooks)) {}
@@ -70,13 +69,15 @@ bool QuoteReconciler::worth_replacing(const LiveQuote& live, const Quote& desire
     // Otherwise: how far is the target from where the quote actually rests?
     // Measuring against the resting price is what makes the quotes track the
     // mid rather than the intention behind them.
-    const Price tick = tick_at(live.price);
-    const Price moved = live.price > desired.price ? live.price - desired.price
-                                                   : desired.price - live.price;
-    if (settings_.requote_threshold_ticks == 0) return moved > 0;
-    // A flicker of less than the threshold is left alone, so the strategy does
-    // not cancel and replace on every update.
-    return moved >= tick * std::max(1, settings_.requote_threshold_ticks);
+    if (settings_.requote_threshold_ticks <= 0) return live.price != desired.price;
+    // Count actual steps, including 10% down to 9.9% and 90% up to 90.1%.
+    Price at = std::min(live.price, desired.price);
+    const Price end = std::max(live.price, desired.price);
+    for (int i = 0; i < settings_.requote_threshold_ticks; ++i) {
+        if (at >= end) return false;
+        at = md::price_above(at);
+    }
+    return at <= end;
 }
 
 void QuoteReconciler::reconcile_side(Side side, const std::optional<Quote>& desired,

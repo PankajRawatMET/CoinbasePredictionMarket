@@ -34,13 +34,6 @@ bool wider_than(Price bid, Price ask, int limit) {
     return at < ask;
 }
 
-// floor() and ceil() of v/2, for prices carried at twice their scale. The mid
-// of a one-tick market sits on a half, and so does either side of an odd
-// spread, so the halves are kept until the rounding below consumes them:
-// truncating earlier would quietly turn a one-tick spread into none at all.
-Price floor_half(Price v) { return v >= 0 ? v / 2 : -((-v + 1) / 2); }
-Price ceil_half(Price v) { return v >= 0 ? (v + 1) / 2 : -((-v) / 2); }
-
 // One side of the book with our own orders taken out of it: the best level
 // that still has somebody else's size on it, and how much of it is theirs.
 //
@@ -140,57 +133,25 @@ DesiredQuotes desired_quotes(const InstrumentView& book, const Position& positio
         return out;
     }
 
-    // Twice the mid, which is exact. The mid itself is only wanted for the
-    // tick band, where half a unit cannot change the answer.
+    // Work in ladder steps. Floor the midpoint before stepping out for
+    // even widths. For odd widths the extra half step goes to the bid
+    // unless the midpoint is already halfway to the next price or higher.
     const Price mid2 = bid_ex_ours.price + ask_ex_ours;
-    const Price mid = mid2 / 2;
+    const Price lower = cpm::md::snap_down(mid2 / 2);
+    const int width = params.spread_ticks;
+    int below = width / 2;
+    if (width % 2 && mid2 < lower + cpm::md::price_above(lower)) ++below;
 
-    const Price tick = tick_at(mid);
-    // The whole width, so each side is half of it away from the mid.
-    const Price span = tick * params.spread_ticks;
+    Price bid = lower;
+    Price ask = lower;
+    for (int i = 0; i < below && bid > 0; ++i) bid = cpm::md::price_below(bid);
+    for (int i = below; i < width && ask < kPriceOne; ++i) ask = cpm::md::price_above(ask);
 
-    // Which way the pair leans. Past a third of the maximum position the
-    // position decides and nothing else does: it is the inventory that has to
-    // come off. Below that, the resting sizes decide.
-    //
-    // 3 * |net| against the limit rather than the limit divided by 3, because
-    // the division would have to round and this way nothing does. A zero
-    // limit disables this as it disables the cap below.
-    const Qty net = position.net;
-    const Qty magnitude = net < 0 ? -net : net;
-    const bool position_decides = params.max_inventory > 0 && 3 * magnitude > params.max_inventory;
-    const Qty bid_qty = bid_ex_ours.qty;
-    // The best NO bid is the best YES offer, one contract for one, so the two
-    // sizes compare directly.
-    const Qty ask_qty = no_bid_ex_ours.qty;
-    // Long rounds down, so the ask lands on the offer and sells before it
-    // buys; short rounds up, so the bid lands on the bid. Flat enough, and we
-    // lean towards whichever side is showing more.
-    const bool round_up = position_decides ? net < 0 : bid_qty > ask_qty;
-    out.rounded_up = round_up;
-    out.round_reason = position_decides ? "position" : "qty imbalance";
-
-    // Onto the grid, both sides the same way. That is what holds the width at
-    // exactly span: rounding each side away from the touch instead would add a
-    // tick whenever the mid fell between two of them.
-    Price bid = round_up ? cpm::md::snap_up(ceil_half(mid2 - span))
-                         : cpm::md::snap_down(floor_half(mid2 - span));
-    Price ask = round_up ? cpm::md::snap_up(ceil_half(mid2 + span))
-                         : cpm::md::snap_down(floor_half(mid2 + span));
-    bid = std::clamp(bid, kMinPrice, kMaxPrice);
-    ask = std::clamp(ask, kMinPrice, kMaxPrice);
-
-    // Never quote through the resting book: a post-only order that would cross
-    // is either slid or rejected, and a reject would halt the run (OE-Q6).
-    //
-    // One price below the touch, not one tick below it. The touch is the
-    // venue's price and need not sit on our grid, and a tick taken off it
-    // lands between rungs: one below 99% is 98%, not 98.9%, and an order at
-    // 98.9% is the reject this line exists to avoid.
-    if (bid >= best_ask) bid = cpm::md::price_below(best_ask);
-    if (ask <= best_bid) ask = cpm::md::price_above(best_bid);
-    if (bid < kMinPrice || ask > kMaxPrice || bid >= ask) {
-        out.reason = "no room between the touch and the price bounds";
+    // Moving a single leg to avoid a cross or a settlement price would
+    // change the width. Wait for a valid pair instead.
+    if (bid < kMinPrice || ask > kMaxPrice || bid >= ask ||
+        bid >= best_ask || ask <= best_bid) {
+        out.reason = "no room for fixed-width post-only quotes";
         return out;
     }
 
@@ -211,10 +172,7 @@ void QuoteManager::announce(const InstrumentView& book, const DesiredQuotes& des
                format_price((best_bid + best_ask) / 2) + " -> quoting " +
                (desired.bid ? format_price(desired.bid->price) : std::string("-")) + " / " +
                (desired.ask ? format_price(desired.ask->price) : std::string("-"));
-        if (!desired.round_reason.empty()) {
-            line += ", rounded " + std::string(desired.rounded_up ? "up" : "down") + " on " +
-                    desired.round_reason;
-        }
+        line += ", rounded down on price grid";
         if (!desired.reason.empty()) line += " (" + desired.reason + ")";
     } else {
         line = "not quoting: " + (desired.reason.empty() ? std::string("no target") : desired.reason);

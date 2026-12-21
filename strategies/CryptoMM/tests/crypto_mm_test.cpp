@@ -68,8 +68,6 @@ Params params(int spread = 4, cpm::Qty quantity = 100) {
     return p;
 }
 
-// The same book with the two resting sizes set apart, which is what the
-// rounding leans on when the position is small.
 InstrumentView book_with(cpm::Price yes_bid, cpm::Price no_bid, cpm::Qty bid_qty,
                          cpm::Qty ask_qty) {
     InstrumentView view = book(yes_bid, no_bid);
@@ -164,22 +162,6 @@ TEST(CryptoMmQuotes, TakesOurOwnSellOffTheNoBook) {
     EXPECT_EQ(quotes.ask->price, 580);
 }
 
-// The sizes that pick the lean are the sizes other people are showing.
-TEST(CryptoMmQuotes, TheLeanReadsTheBookWithoutOurOwnSize) {
-    using cpm::strategy::LiveLeg;
-    // Mid 0.545, so the rounding has to pick a side. 6 on the bid, 4 on the
-    // ask: left alone it leans up, towards the heavier bid.
-    const auto market = book_with(500, 410, 600, 400);
-    EXPECT_TRUE(desired_quotes(market, flat(), params(2)).rounded_up);
-
-    // But 3 of those 6 are ours, so the bid other people are showing is 3
-    // against their 4, and the lean goes the other way.
-    const std::vector<LiveLeg> mine{{Side::Buy, "mm-3", 500, 300, false}};
-    const auto quotes = desired_quotes(market, flat(), params(2), mine);
-    EXPECT_FALSE(quotes.rounded_up) << "it leaned on its own order";
-    EXPECT_EQ(quotes.round_reason, "qty imbalance");
-}
-
 // When we are the only order in the book there is no market to lean on, so
 // nothing is quoted rather than this strategy pricing off itself.
 TEST(CryptoMmQuotes, QuotesNothingWhenTheOnlyOrdersAreOurs) {
@@ -215,7 +197,7 @@ TEST(CryptoMmQuotes, NeverSubtractsALevelBelowZero) {
 // instead added a tick whenever the mid landed between two of them.
 TEST(CryptoMmQuotes, TheWidthIsExactlyWhatWasAskedFor) {
     for (const int width : {1, 2, 3, 4, 5, 7}) {
-        // Mid 0.550 (on a rung) and mid 0.545 (between two), leaning both ways.
+        // Mid 0.550 (on a rung) and mid 0.545 (between two), with either side heavier.
         for (const auto& market : {book_with(500, 400, 600, 400),
                                    book_with(500, 400, 400, 600),
                                    book_with(500, 410, 600, 400),
@@ -224,78 +206,58 @@ TEST(CryptoMmQuotes, TheWidthIsExactlyWhatWasAskedFor) {
             ASSERT_TRUE(quotes.bid.has_value()) << width;
             ASSERT_TRUE(quotes.ask.has_value()) << width;
             EXPECT_EQ(quotes.ask->price - quotes.bid->price, 10 * width)
-                << "width " << width << ", rounded " << (quotes.rounded_up ? "up" : "down");
+                << "width " << width;
         }
     }
 }
 
-// Two ticks wide off the back of the market, which is what this is for: a
-// one-tick market, a two-tick quote, and the side we land on decided by the
-// sizes resting on each.
-TEST(CryptoMmQuotes, TwoTicksWideLandsOnTheHeavierSide) {
-    // YES bid 0.500 with 6 contracts, YES ask 0.510 with 4: mid 0.505.
-    const auto heavy_bid = desired_quotes(book_with(500, 490, 600, 400), flat(), params(2));
-    ASSERT_TRUE(heavy_bid.bid.has_value());
-    EXPECT_TRUE(heavy_bid.rounded_up);
-    EXPECT_EQ(heavy_bid.round_reason, "qty imbalance");
-    EXPECT_EQ(heavy_bid.bid->price, 500) << "on the best bid, where the size is";
-    EXPECT_EQ(heavy_bid.ask->price, 520) << "and a tick above the offer";
-
-    // The same market with the sizes the other way round.
-    const auto heavy_ask = desired_quotes(book_with(500, 490, 400, 600), flat(), params(2));
-    ASSERT_TRUE(heavy_ask.ask.has_value());
-    EXPECT_FALSE(heavy_ask.rounded_up);
-    EXPECT_EQ(heavy_ask.bid->price, 490) << "a tick below the bid";
-    EXPECT_EQ(heavy_ask.ask->price, 510) << "and on the best offer";
-
-    // Equal sizes lean nowhere, so the strict comparison rounds down.
-    const auto level = desired_quotes(book_with(500, 490, 500, 500), flat(), params(2));
-    EXPECT_FALSE(level.rounded_up);
-    EXPECT_EQ(level.ask->price, 510);
+TEST(CryptoMmQuotes, FloorsRegardlessOfInventoryAndSize) {
+    auto p = params(2);
+    p.max_inventory = 300;
+    for (int net : {-101, 0, 101}) {
+        auto position = flat();
+        position.net = net;
+        for (int size : {400, 600}) {
+            const auto q = desired_quotes(book_with(500, 490, size, 500), position, p);
+            ASSERT_TRUE(q.bid && q.ask);
+            EXPECT_EQ(q.bid->price, 490);
+            EXPECT_EQ(q.ask->price, 510);
+        }
+    }
 }
 
-// Past a third of the maximum position the inventory decides and the sizes
-// stop mattering: long sits on the offer so it sells first, short sits on the
-// bid so it buys first.
-TEST(CryptoMmQuotes, PastAThirdOfTheLimitThePositionDecides) {
-    auto p = params(2);
-    p.max_inventory = 300;  // a third is 100
+TEST(CryptoMmQuotes, FloorsAcrossTickBands) {
+    // 9.6/13 and 9.6/14 imply 11.3 and 11.8. Both asks floor to 13.
+    for (int no : {870, 860}) {
+        const auto q = desired_quotes(book_with(96, no, 7500, 1700), flat(), params(4));
+        ASSERT_TRUE(q.bid && q.ask);
+        EXPECT_EQ(q.bid->price, 99);
+        EXPECT_EQ(q.ask->price, 130);
+    }
+    const auto high = desired_quotes(book(880, 96), flat(), params(4));
+    ASSERT_TRUE(high.bid && high.ask);
+    EXPECT_EQ(high.bid->price, 870);
+    EXPECT_EQ(high.ask->price, 901);
+}
 
-    // Long, on a book whose sizes say the opposite.
-    Position lengthy = flat();
-    lengthy.net = 101;
-    const auto when_long = desired_quotes(book_with(500, 490, 600, 400), lengthy, p);
-    EXPECT_FALSE(when_long.rounded_up) << "long rounds down";
-    EXPECT_EQ(when_long.round_reason, "position");
-    EXPECT_EQ(when_long.ask->price, 510) << "on the offer, selling first";
+TEST(CryptoMmQuotes, SkipsPairsThatCannotFit) {
+    for (const auto& market : {book(1, 997), book(997, 1)}) {
+        const auto q = desired_quotes(market, flat(), params(6));
+        EXPECT_FALSE(q.bid);
+        EXPECT_FALSE(q.ask);
+    }
+}
 
-    Position shorted = flat();
-    shorted.net = -101;
-    const auto when_short = desired_quotes(book_with(500, 490, 400, 600), shorted, p);
-    EXPECT_TRUE(when_short.rounded_up) << "short rounds up";
-    EXPECT_EQ(when_short.round_reason, "position");
-    EXPECT_EQ(when_short.bid->price, 500) << "on the bid, buying first";
-
-    // Exactly a third is not past it, so the sizes still decide.
-    Position third = flat();
-    third.net = 100;
-    const auto at_third = desired_quotes(book_with(500, 490, 600, 400), third, p);
-    EXPECT_TRUE(at_third.rounded_up);
-    EXPECT_EQ(at_third.round_reason, "qty imbalance");
-
-    // A third of an odd limit needs no rounding: 3 * |net| against the limit.
-    p.max_inventory = 100;
-    Position just_over = flat();
-    just_over.net = 34;  // 102 > 100
-    EXPECT_EQ(desired_quotes(book(500, 490), just_over, p).round_reason, "position");
-    Position just_under = flat();
-    just_under.net = 33;  // 99 < 100
-    EXPECT_EQ(desired_quotes(book(500, 490), just_under, p).round_reason, "qty imbalance");
-
-    // And a disabled limit disables the lean, as it disables the cap.
-    p.max_inventory = 0;
-    EXPECT_EQ(desired_quotes(book_with(500, 490, 600, 400), lengthy, p).round_reason,
-              "qty imbalance");
+TEST(CryptoMmQuotes, ExactLadderWidthAcrossAllBands) {
+    for (int width : {1, 2, 3, 4, 6, 7, 20}) {
+        for (int bid = 1; bid < 998; ++bid) {
+            const auto q = desired_quotes(book(bid, 998 - bid), flat(), params(width));
+            if (!q.bid || !q.ask) continue;
+            auto expected = q.bid->price;
+            for (int i = 0; i < width; ++i) expected = cpm::md::price_above(expected);
+            EXPECT_EQ(q.ask->price, expected) << bid << " width " << width;
+        }
+    }
 }
 
 // The mid is taken from both sides, so a one-sided book is not quotable.
@@ -328,18 +290,12 @@ TEST(CryptoMmQuotes, RoundsBothSidesTheSameWay) {
     EXPECT_EQ(down.bid->price, 530) << "0.535 rounded down";
     EXPECT_EQ(down.ask->price, 550) << "0.555 rounded down too, not up to 0.560";
 
-    const auto up = desired_quotes(book_with(500, 410, 600, 400), flat(), params(2));
-    EXPECT_EQ(up.bid->price, 540) << "0.535 rounded up";
-    EXPECT_EQ(up.ask->price, 560) << "0.555 rounded up";
-
-    for (const auto& quotes : {down, up}) {
-        EXPECT_EQ(quotes.bid->price % 10, 0);
-        EXPECT_EQ(quotes.ask->price % 10, 0);
-    }
+    const auto heavy = desired_quotes(book_with(500, 410, 600, 400), flat(), params(2));
+    ASSERT_TRUE(heavy.bid && heavy.ask);
+    EXPECT_EQ(heavy.bid->price, 530);
+    EXPECT_EQ(heavy.ask->price, 550);
 }
 
-// A quote that would cross is stepped back: a post-only reject would halt the
-// run (OE-Q6), so the strategy does not even try.
 TEST(CryptoMmQuotes, NeverQuotesThroughTheRestingBook) {
     // A one-tick-wide market: YES bid 0.500, YES ask 0.510, mid 0.505.
     const auto quotes = desired_quotes(book(500, 490), flat(), params(2));
@@ -1070,10 +1026,7 @@ TEST(CryptoMmDriver, AHalfTickMoveLeavesBothQuotesAlone) {
     EXPECT_EQ(fake.cancels.size(), 2u) << "the pair moves as a pair";
 }
 
-// The lean changing is a move of the whole pair by one tick, so it costs two
-// cancels and two re-submits. There is no hysteresis in it: a book whose two
-// sizes keep trading places keeps paying that.
-TEST(CryptoMmDriver, AnImbalanceFlipReQuotesBothSides) {
+TEST(CryptoMmDriver, AnImbalanceFlipLeavesBothSidesAlone) {
     Fake fake;
     // Mid 0.545, four ticks wide, the ask heavier: the pair rounds down from
     // 0.525 / 0.565 to 0.520 / 0.560.
@@ -1082,8 +1035,16 @@ TEST(CryptoMmDriver, AnImbalanceFlipReQuotesBothSides) {
     ASSERT_EQ(fake.manager->live_bid()->price, 520);
     ASSERT_EQ(fake.manager->live_ask()->price, 560);
 
-    // The same market, the bid now heavier: up a tick, both sides.
     fake.manager->on_market(book_with(500, 410, 600, 400), flat(), {});
+    EXPECT_TRUE(fake.cancels.empty());
+}
+
+TEST(CryptoMmDriver, RequotesOneStepBelowTenPercent) {
+    Fake fake;
+    fake.manager->on_market(book(110, 870), flat(), {});
+    for (auto& order : fake.sent) fake.acknowledge(order);
+    ASSERT_EQ(fake.manager->live_bid()->price, 100);
+    fake.manager->on_market(book(100, 880), flat(), {});
     EXPECT_EQ(fake.cancels.size(), 2u);
 }
 

@@ -14,8 +14,7 @@
 
 // CryptoMM: a two-sided quoting strategy. It quotes a bid and an ask a fixed
 // number of ticks apart around the mid, each for a fixed quantity, and
-// re-quotes when the target moves. Which of the two the mid's rounding
-// favours is the lean: the resting sizes, or the position once there is one.
+// re-quotes when the target moves.
 // See desired_quotes() below.
 //
 // It depends on both containers - the book from market_data, the order path
@@ -35,10 +34,7 @@ using cpm::md::tick_at;
 
 struct Params {
     std::string symbol;
-    // The whole width of the market we make, in ticks: each side is quoted
-    // half of this away from the mid, so 2 is a two-tick-wide market. An odd
-    // width puts the pair on a half tick, which is what the rounding tilt
-    // below resolves - and it resolves it without ever widening us.
+    // Total number of valid price steps between the two quotes.
     int spread_ticks = 4;
     // How much to show on each side (the "y"), in hundredths of a contract.
     Qty quantity = 100;
@@ -100,18 +96,8 @@ struct Params {
 // ask implied by the best NO bid (1.000 - best NO bid). Without both there is
 // no mid and nothing is quoted.
 //
-// Both quotes are mid +/- half the spread, and both round the same way onto
-// the grid. Which way is the whole of the lean:
-//
-//   * past a third of the maximum position, the position decides - round down
-//     when long, so the ask lands on the offer and sells first; round up when
-//     short, so the bid lands on the bid and buys first;
-//   * otherwise the resting sizes decide - round up towards the heavier bid,
-//     down towards the heavier ask, and down on a tie.
-//
-// Rounding both prices the same way is what keeps the width exactly as
-// configured: rounding each away from the touch instead would widen us by a
-// tick whenever the mid fell between two of them.
+// Center a fixed-width pair on the ladder and round down regardless of
+// inventory or resting sizes. Skip pairs outside the post-only price bounds.
 // `ours` is what this daemon has resting on the instrument. Those quantities
 // come off the book before the mid and the sizes are read: the touch we lean
 // on is the one other people are making. A level whose whole size is ours
